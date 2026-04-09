@@ -82,32 +82,139 @@ def parse_sg_num(val):
         return np.nan
 
 
+def find_col(df, candidates):
+    """Find the first matching column name from a list of candidates.
+    Also tries fuzzy match (lowercase, stripped, no special chars)."""
+    for c in candidates:
+        if c in df.columns:
+            return c
+    # Fuzzy match
+    def normalize(s):
+        return "".join(ch for ch in s.lower() if ch.isalnum())
+    for c in candidates:
+        cn = normalize(c)
+        for real_col in df.columns:
+            if normalize(real_col) == cn:
+                return real_col
+    return None
+
+
+# Canonical column mapping: internal_name → list of possible CSV column names
+COL_MAP = {
+    "Symbol":              ["Symbol", "Ticker", "symbol", "ticker", "SYMBOL"],
+    "Current Price":       ["Current Price", "Price", "Last", "Close", "current price", "Last Price"],
+    "Previous Close":      ["Previous Close", "Prev Close", "previous close", "PreviousClose"],
+    "Stock Volume":        ["Stock Volume", "Volume", "stock volume", "StockVolume"],
+    "52 Week High":        ["52 Week High", "52WeekHigh", "52 Wk High", "52wk high"],
+    "52 Week Low":         ["52 Week Low", "52WeekLow", "52 Wk Low", "52wk low"],
+    "Earnings Date":       ["Earnings Date", "EarningsDate", "earnings date"],
+    "Key Gamma Strike":    ["Key Gamma Strike", "KeyGammaStrike", "key gamma strike"],
+    "Key Delta Strike":    ["Key Delta Strike", "KeyDeltaStrike", "key delta strike"],
+    "Hedge Wall":          ["Hedge Wall", "HedgeWall", "hedge wall"],
+    "Call Wall":           ["Call Wall", "CallWall", "call wall"],
+    "Put Wall":            ["Put Wall", "PutWall", "put wall"],
+    "Options Impact":      ["Options Impact", "OptionsImpact", "options impact"],
+    "Call Gamma":          ["Call Gamma", "CallGamma", "call gamma"],
+    "Put Gamma":           ["Put Gamma", "PutGamma", "put gamma"],
+    "Next Exp Gamma":      ["Next Exp Gamma", "NextExpGamma", "next exp gamma"],
+    "Next Exp Delta":      ["Next Exp Delta", "NextExpDelta", "next exp delta"],
+    "Top Gamma Exp":       ["Top Gamma Exp", "TopGammaExp", "top gamma exp"],
+    "Top Delta Exp":       ["Top Delta Exp", "TopDeltaExp", "top delta exp"],
+    "Call Volume":         ["Call Volume", "CallVolume", "call volume"],
+    "Put Volume":          ["Put Volume", "PutVolume", "put volume"],
+    "Next Exp Call Vol":   ["Next Exp Call Vol", "NextExpCallVol"],
+    "Next Exp Put Vol":    ["Next Exp Put Vol", "NextExpPutVol"],
+    "Put/Call OI Ratio":   ["Put/Call OI Ratio", "Put/Call OI\xa0Ratio", "PutCallOIRatio", "P/C OI Ratio", "Put Call OI Ratio"],
+    "Volume Ratio":        ["Volume Ratio", "VolumeRatio", "volume ratio"],
+    "Gamma Ratio":         ["Gamma Ratio", "GammaRatio", "gamma ratio"],
+    "Delta Ratio":         ["Delta Ratio", "DeltaRatio", "delta ratio"],
+    "NE Skew":             ["NE Skew", "NESkew", "ne skew", "NE_Skew"],
+    "Skew":                ["Skew", "skew"],
+    "1 M RV":              ["1 M RV", "1MRV", "1 m rv", "1M RV"],
+    "1 M IV":              ["1 M IV", "1MIV", "1 m iv", "1M IV"],
+    "IV Rank":             ["IV Rank", "IVRank", "iv rank"],
+    "Garch Rank":          ["Garch Rank", "GarchRank", "garch rank", "GARCH Rank"],
+    "Skew Rank":           ["Skew Rank", "SkewRank", "skew rank"],
+    "Options Implied Move":["Options Implied Move", "OptionsImpliedMove", "options implied move", "Implied Move"],
+    "DPI":                 ["DPI", "dpi"],
+    "% DPI Volume":        ["% DPI Volume", "%DPIVolume", "% dpi volume", "DPI Volume %"],
+    "5 day DPI":           ["5 day DPI", "5DayDPI", "5 Day DPI", "5dayDPI", "5day DPI"],
+    "5d % DPI Volume":     ["5d % DPI Volume", "5d%DPIVolume", "5d DPI Volume %"],
+    "isWatchlisted":       ["isWatchlisted", "IsWatchlisted", "Watchlisted"],
+}
+
+
 def load_data(uploaded_file):
-    """Load and preprocess SpotGamma CSV."""
+    """Load and preprocess SpotGamma CSV with robust column detection."""
     if uploaded_file is None:
         return None
 
     raw = uploaded_file.read()
-    for enc in ["utf-8", "utf-8-sig", "latin-1", "cp1252"]:
+    text = None
+    for enc in ["utf-8-sig", "utf-8", "latin-1", "cp1252"]:
         try:
             text = raw.decode(enc)
             break
         except Exception:
             continue
-    else:
+    if text is None:
         return None
 
-    df = pd.read_csv(io.StringIO(text))
-    # Normalize column names (handle NBSP etc.)
-    df.columns = [c.replace("\xa0", " ").strip() for c in df.columns]
+    # Handle potential BOM and whitespace issues
+    text = text.lstrip("\ufeff")
 
-    # Columns with SpotGamma '-prefix for negatives
+    try:
+        df = pd.read_csv(io.StringIO(text))
+    except Exception as e:
+        st.error(f"CSV parse error: {e}")
+        return None
+
+    if df.empty:
+        return None
+
+    # ── Step 1: Normalize column names ──
+    # Remove NBSP, BOM chars, extra whitespace
+    df.columns = [
+        c.replace("\xa0", " ").replace("\ufeff", "").strip()
+        for c in df.columns
+    ]
+
+    # ── Step 2: Map columns to canonical names ──
+    rename_map = {}
+    for canonical, candidates in COL_MAP.items():
+        found = find_col(df, candidates)
+        if found and found != canonical:
+            rename_map[found] = canonical
+    if rename_map:
+        df = df.rename(columns=rename_map)
+
+    # ── Step 3: Verify we have the minimum required columns ──
+    # We need at least Symbol and Current Price
+    if "Symbol" not in df.columns:
+        # Try to find any column that looks like a ticker column
+        for col in df.columns:
+            sample = df[col].dropna().head(5).astype(str)
+            if sample.str.match(r'^[A-Z]{1,5}$').all():
+                df = df.rename(columns={col: "Symbol"})
+                break
+
+    if "Symbol" not in df.columns:
+        st.error("Cannot find a 'Symbol' or 'Ticker' column in the CSV. "
+                 f"Available columns: {list(df.columns)[:10]}...")
+        return None
+
+    if "Current Price" not in df.columns:
+        st.error("Cannot find a 'Current Price' column. "
+                 f"Available columns: {list(df.columns)[:10]}...")
+        return None
+
+    # ── Step 4: Parse SpotGamma's special '-prefix negatives ──
     prefix_cols = ["Call Gamma", "Put Gamma", "Delta Ratio", "NE Skew", "Skew"]
     for col in prefix_cols:
         if col in df.columns:
             df[col] = df[col].apply(parse_sg_num)
 
-    # Standard float columns
+    # ── Step 5: Convert numeric columns ──
     float_cols = [
         "Current Price", "Previous Close", "Stock Volume",
         "52 Week High", "52 Week Low",
@@ -125,7 +232,7 @@ def load_data(uploaded_file):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    # Normalize 0-1 → 0-100 for percentage fields
+    # ── Step 6: Normalize percentages (0-1 → 0-100) ──
     pct_01 = {
         "IV Rank": "IV Rank %",
         "Garch Rank": "Garch Rank %",
@@ -139,13 +246,25 @@ def load_data(uploaded_file):
 
     # DPI normalization
     if "5 day DPI" in df.columns:
-        df["5d DPI %"] = df["5 day DPI"].apply(lambda x: x * 100 if not pd.isna(x) and x <= 1.01 else x)
+        df["5d DPI %"] = df["5 day DPI"].apply(
+            lambda x: x * 100 if not pd.isna(x) and x <= 1.01 else x
+        )
     if "DPI" in df.columns:
-        df["DPI %"] = df["DPI"].apply(lambda x: x * 100 if not pd.isna(x) and x <= 1.01 else x)
+        df["DPI %"] = df["DPI"].apply(
+            lambda x: x * 100 if not pd.isna(x) and x <= 1.01 else x
+        )
 
-    # Change %
+    # ── Step 7: Computed columns ──
     df["Symbol"] = df["Symbol"].astype(str).str.strip()
-    df["Change %"] = (df["Current Price"] - df["Previous Close"]) / df["Previous Close"] * 100
+
+    if "Previous Close" in df.columns:
+        df["Change %"] = (
+            (df["Current Price"] - df["Previous Close"])
+            / df["Previous Close"].replace(0, np.nan)
+            * 100
+        )
+    else:
+        df["Change %"] = 0.0
 
     return df
 
@@ -743,6 +862,22 @@ def synthesize_layer1(equity_c, vol_c, rates_c, sector_c, cross_c, inst_c, df):
         "strategy": strategy,
         "levels": levels,
         "risk_alerts": risk_alerts,
+        "sub_scores": {
+            "权益体制": eq_map.get(equity_c, 0),
+            "波动率": vol_map.get(vol_c, 0),
+            "利率环境": rates_map.get(rates_c, 0),
+            "板块轮动": sector_map.get(sector_c, 0),
+            "跨资产": cross_map.get(cross_c, 0),
+            "机构站位": inst_map.get(inst_c, 0),
+        },
+        "sub_conclusions": {
+            "equity": equity_c,
+            "vol": vol_c,
+            "rates": rates_c,
+            "sector": sector_c,
+            "cross": cross_c,
+            "inst": inst_c,
+        },
     }
 
 
@@ -977,50 +1112,72 @@ def render_signal_tags(signals):
 # ══════════════════════════════════════════════════════════════════════
 
 def main():
-    st.title("📊 SpotGamma Options Flow System")
-    st.caption("Layer 1: Macro Structure (6 sub-judgments) → Layer 2: Stock Scoring")
+    st.title("📊 SpotGamma 期权流分析系统")
+    st.caption("第一层：宏观结构 (六维度研判) → 第二层：个股评分")
 
     # ── Sidebar ──
     with st.sidebar:
-        st.header("📁 Upload Data")
-        uploaded = st.file_uploader("SpotGamma CSV (T-1)", type=["csv"])
+        st.header("📁 数据上传")
+        uploaded = st.file_uploader("SpotGamma CSV (T-1收盘数据)", type=["csv"])
 
         st.divider()
-        st.header("⚙️ Filters")
-        custom_syms = st.text_input("Add to macro watchlist", placeholder="AMD, COIN, SOFI")
+        st.header("⚙️ 设置")
+        custom_syms = st.text_input("自定义观察标的", placeholder="AMD, COIN, SOFI")
         st.divider()
-        st.subheader("Layer 2 Filters")
-        score_range = st.slider("Score range", -100, 100, (-100, 100))
-        regime_filter = st.multiselect("Regime", ["breakout", "mean-rev", "high-vol"], default=["breakout", "mean-rev", "high-vol"])
-        sort_col = st.selectbox("Sort by", ["Score", "Change %", "5d DPI", "IV Rank", "Gamma Ratio"])
-        sort_asc = st.checkbox("Ascending")
+        st.subheader("第二层筛选")
+        score_range = st.slider("评分范围", -100, 100, (-100, 100))
+        regime_filter = st.multiselect("体制筛选", ["breakout", "mean-rev", "high-vol"], default=["breakout", "mean-rev", "high-vol"])
+        sort_col = st.selectbox("排序", ["Score", "Change %", "5d DPI", "IV Rank", "Gamma Ratio"])
+        sort_asc = st.checkbox("升序")
 
     if uploaded is None:
-        st.info("👆 Upload SpotGamma CSV to begin.")
-        with st.expander("📐 System Architecture"):
+        st.info("👆 在左侧上传 SpotGamma CSV 开始分析。")
+        with st.expander("📐 系统架构"):
             st.markdown("""
-**Layer 1 — Macro Structure (6 sub-judgments):**
-1. **Equity Regime**: SPY/QQQ/IWM/DIA → full-breakout / largecap-breakout / mean-rev / risk-divergence / risk-off
-2. **Vol Regime**: VIX level + structure + SPY/QQQ IV surface
-3. **Rates Regime**: TLT × HYG → easing-bid / flight-to-quality / growth-confidence / rate-stress
-4. **Sector Rotation**: SMH/XLF/XLE/XLK/XLV/XLU/XBI/ARKK → offense-tech / cyclical / defense / broad
-5. **Cross-Asset**: GLD/SLV/USO/UNG/IBIT → safe-haven / inflation / stagflation / demand-shock
-6. **Institutional**: DPI aggregation across indices and sectors
+**第一层 — 宏观结构 (六维度研判):**
+1. **权益体制**: SPY/QQQ/IWM/DIA → 全面突破 / 大盘突破 / 均值回归 / 分裂 / 风险关闭
+2. **波动率体制**: VIX 水平 + 结构 + SPY/QQQ IV曲面
+3. **利率环境**: TLT × HYG → 宽松 / 避险 / 增长信心 / 压力
+4. **板块轮动**: SMH/XLF/XLE/XLK/XLV/XLU/XBI/ARKK
+5. **跨资产信号**: GLD/SLV/USO/UNG/IBIT
+6. **机构站位**: DPI 暗池汇总
 
-**Layer 2 — Stock Scoring (-100 to +100):**
-10 dimensions: regime, volume flow, ATM ratio, gamma ratio, delta ratio, NE skew, skew divergence, DPI, IV context, gamma concentration.
+**第二层 — 个股评分 (-100 到 +100):**
+10维度：体制、成交量、ATM比率、Gamma比率、Delta比率、NE偏斜、偏斜分歧、DPI、IV环境、Gamma集中度。
             """)
         return
 
     df = load_data(uploaded)
     if df is None or len(df) == 0:
-        st.error("Failed to parse CSV.")
+        st.error("Failed to parse CSV. Check the file format.")
         return
 
-    st.success(f"✅ {len(df)} tickers loaded")
+    # Check key columns
+    missing_critical = []
+    for col in ["Symbol", "Current Price"]:
+        if col not in df.columns:
+            missing_critical.append(col)
+    if missing_critical:
+        st.error(f"Missing critical columns: {missing_critical}")
+        st.info(f"Detected columns: {list(df.columns)[:15]}...")
+        return
+
+    # Count macro symbols found
+    found_macro = [s for s in ALL_MACRO_SYMS if s in df["Symbol"].values]
+    st.success(f"✅ {len(df)} tickers loaded | {len(found_macro)} macro watchlist symbols found")
+
+    with st.sidebar:
+        with st.expander("🔧 Debug: detected columns"):
+            st.caption(f"Total columns: {len(df.columns)}")
+            st.caption(f"Columns: {', '.join(df.columns[:20])}...")
+            macro_status = []
+            for sym in ["SPY","QQQ","IWM","DIA","VIX","TLT","HYG","SMH","XLF","XLE","XLK","XLV","XLU","XBI","ARKK","GLD","SLV","USO","IBIT"]:
+                found = "✅" if sym in df["Symbol"].values else "❌"
+                macro_status.append(f"{found} {sym}")
+            st.caption("Watchlist: " + " | ".join(macro_status))
 
     # ── Tabs ──
-    tab1, tab2, tab3 = st.tabs(["🌍 Layer 1: Macro", "📊 Layer 2: Scoring", "🔍 Deep Dive"])
+    tab1, tab2, tab3 = st.tabs(["🌍 第一层：宏观结构", "📊 第二层：个股评分", "🔍 个股深度分析"])
 
     # ════════════════════════════════════════════
     # TAB 1: LAYER 1
@@ -1038,59 +1195,161 @@ def main():
         # Synthesize
         guidance = synthesize_layer1(eq_c, vol_c, rates_c, sector_c, cross_c, inst_c, df)
 
-        # ── QQQ Trading Guidance (top of page) ──
-        st.subheader("🎯 QQQ Trading Guidance")
+        # ═══════════════════════════════════════════
+        # 综合研判面板 (最顶部、最显眼)
+        # ═══════════════════════════════════════════
 
-        dir_map = {
-            "bull": ("🟢 **BULLISH**", "success"),
-            "lean-bull": ("🟡 **LEAN BULLISH**", "info"),
-            "neutral": ("⚪ **NEUTRAL**", "warning"),
-            "lean-bear": ("🟠 **LEAN BEARISH**", "warning"),
-            "bear": ("🔴 **BEARISH**", "error"),
+        dir_cn = {
+            "bull":      ("🟢 看多", "#0F6E56", "#f0fdf4", "#dcfce7"),
+            "lean-bull": ("🟡 偏多", "#854F0B", "#fefce8", "#fef9c3"),
+            "neutral":   ("⚪ 中性", "#5F5E5A", "#f9fafb", "#f3f4f6"),
+            "lean-bear": ("🟠 偏空", "#993C1D", "#fff7ed", "#ffedd5"),
+            "bear":      ("🔴 看空", "#A32D2D", "#fef2f2", "#fee2e2"),
         }
-        dir_label, dir_type = dir_map.get(guidance["direction"], ("⚪ Neutral", "info"))
+        dir_label, dir_text_color, dir_bg, dir_border_bg = dir_cn.get(
+            guidance["direction"], ("⚪ 中性", "#5F5E5A", "#f9fafb", "#f3f4f6")
+        )
 
-        # Direction + score
-        c1, c2, c3 = st.columns([1, 1, 2])
-        with c1:
-            st.metric("Direction", guidance["direction"].upper(), delta=f"Score: {guidance['score']:+d}")
-        with c2:
-            qqq = get_row(df, "QQQ")
-            if qqq is not None:
-                qqq_price = qqq.get("Current Price", np.nan)
-                qqq_chg = qqq.get("Change %", np.nan)
-                st.metric("QQQ", f"${qqq_price:.2f}", delta=f"{qqq_chg:+.2f}%")
-        with c3:
-            st.markdown("**Strategy:**")
-            for s in guidance["strategy"]:
-                st.markdown(f"- {s}")
+        st.markdown(f"""
+        <div style="background:{dir_bg}; border:2px solid {dir_border_bg}; border-radius:12px; padding:20px 24px; margin-bottom:20px;">
+            <div style="display:flex; align-items:center; gap:16px; margin-bottom:12px;">
+                <span style="font-size:28px; font-weight:700; color:{dir_text_color};">{dir_label}</span>
+                <span style="font-size:16px; color:#666;">综合得分: <b>{guidance['score']:+d}</b> / ±14</span>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
 
-        # Key levels
+        # ── 六维度得分条 ──
+        sub_scores = guidance["sub_scores"]
+        score_html = '<div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px;">'
+        for name, val in sub_scores.items():
+            if val > 0:
+                color = "#0F6E56"; bg = "rgba(15,110,86,0.1)"
+            elif val < 0:
+                color = "#A32D2D"; bg = "rgba(163,45,45,0.1)"
+            else:
+                color = "#888"; bg = "rgba(136,135,128,0.08)"
+            score_html += f'<span style="background:{bg}; color:{color}; padding:4px 12px; border-radius:6px; font-size:13px; font-weight:500;">{name}: {val:+d}</span>'
+        score_html += '</div>'
+        st.markdown(score_html, unsafe_allow_html=True)
+
+        # ── QQQ 关键价位 ──
         if guidance["levels"]:
-            st.markdown("**Key levels:**")
-            level_cols = st.columns(len(guidance["levels"]))
+            level_cn = {
+                "Hedge Wall (pivot)": "对冲墙 (多空分界)",
+                "Call Wall (resistance)": "看涨墙 (阻力)",
+                "Put Wall (support)": "看跌墙 (支撑)",
+                "Key Gamma (magnet)": "关键Gamma (磁吸)",
+                "Implied Low": "隐含下限",
+                "Implied High": "隐含上限",
+            }
+            st.markdown("**QQQ 关键价位:**")
+            level_cols = st.columns(min(len(guidance["levels"]), 6))
             for i, (name, val) in enumerate(guidance["levels"].items()):
                 with level_cols[i]:
-                    st.metric(name, f"{val:.1f}" if isinstance(val, float) else str(val))
+                    cn_name = level_cn.get(name, name)
+                    st.metric(cn_name, f"{val:.1f}" if isinstance(val, float) else str(val))
 
-        # Risk alerts
+        # ── 策略建议 ──
+        st.markdown("**📋 策略建议:**")
+        for s in guidance["strategy"]:
+            st.markdown(f"- {s}")
+
+        # ── 风险警报 ──
         if guidance["risk_alerts"]:
-            st.markdown("---")
-            st.markdown("**⚠️ Risk alerts:**")
             for alert in guidance["risk_alerts"]:
-                st.warning(alert)
+                st.warning(f"⚠️ {alert}")
 
+        # ═══════════════════════════════════════════
+        # 综合研判文字总结
+        # ═══════════════════════════════════════════
         st.markdown("---")
+        st.subheader("📝 综合研判")
 
-        # ── 6 Sub-Judgments ──
-        st.subheader("Six-Dimension Analysis")
+        # Build narrative
+        sub_c = guidance["sub_conclusions"]
+        narrative_parts = []
+
+        # Equity
+        eq_cn = {
+            "full-breakout": "SPY/QQQ/IWM 全面突破 Call Wall，做市商被迫追涨，动能极强",
+            "largecap-breakout": "SPY/QQQ 突破 Call Wall 但 IWM 滞后，大盘权重股驱动，市场广度不足",
+            "mean-reversion": "三大指数均在 Hedge Wall 之上运行，处于均值回归区间",
+            "risk-divergence": "大盘稳定但小盘 IWM 跌破 Hedge Wall，大小盘出现分裂",
+            "risk-off": "多个指数跌破 Hedge Wall，市场进入高波动趋势体制",
+            "mixed": "指数体制信号混杂，方向不明确",
+        }
+        narrative_parts.append(f"**权益体制**: {eq_cn.get(sub_c['equity'], sub_c['equity'])}。")
+
+        # Vol
+        vol_cn = {
+            "vol-suppressed": "VIX 被极度压制，波动率处于低位，期权卖方环境，但需警惕尾部风险",
+            "low-vol": "VIX 偏低，波动率温和，适合卖出 premium",
+            "normal": "VIX 处于正常水平，波动率环境中性",
+            "elevated": "VIX 抬升，波动率偏高，需保持警惕",
+            "high": "VIX 处于恐慌水平，高波动环境，趋势交易优先",
+            "crisis": "VIX 达到危机级别，全面风控模式",
+        }
+        narrative_parts.append(f"**波动率**: {vol_cn.get(sub_c['vol'], sub_c['vol'])}。")
+
+        # Rates
+        rates_cn = {
+            "easing-bid": "TLT 和 HYG 双双走强，利率下行+信用缓解，最利好成长股",
+            "flight-to-quality": "TLT 走强但 HYG 走弱，资金流向安全资产，信用风险抬头",
+            "growth-confidence": "TLT 走弱(利率上行)但 HYG 稳定，市场对经济增长有信心",
+            "rate-stress": "TLT 和 HYG 双双走弱，利率+信用双杀，最差环境",
+            "mixed": "利率信号混杂",
+            "unknown": "利率数据不完整",
+        }
+        narrative_parts.append(f"**利率环境**: {rates_cn.get(sub_c['rates'], sub_c['rates'])}。")
+
+        # Sector
+        sector_cn = {
+            "offense-tech": "科技/半导体板块领涨，资金涌向成长股，QQQ 多头有支撑",
+            "offense-cyclical": "周期板块(金融/能源)领涨，Growth→Value 轮动中，QQQ 上行空间可能受限",
+            "defense": "防御板块(公用/医疗)领涨、进攻板块走弱，典型 Late-cycle 信号",
+            "broad-riskon": "各板块全面走强，广泛 Risk-On",
+            "broad-riskoff": "各板块全面走弱，广泛 Risk-Off",
+            "mixed": "板块轮动方向不明确",
+            "unknown": "板块数据不完整",
+        }
+        narrative_parts.append(f"**板块轮动**: {sector_cn.get(sub_c['sector'], sub_c['sector'])}。")
+
+        # Cross-asset
+        cross_cn = {
+            "safe-haven": "黄金+国债双双走强，全面避险模式",
+            "inflation": "黄金+原油双涨，通胀交易活跃",
+            "stagflation": "黄金涨但原油崩，滞胀恐慌",
+            "demand-shock": "原油暴跌，需求冲击信号，衰退担忧",
+            "supply-crisis": "原油+黄金同涨，供给侧危机或地缘风险",
+            "neutral": "跨资产信号中性",
+        }
+        narrative_parts.append(f"**跨资产**: {cross_cn.get(sub_c['cross'], sub_c['cross'])}。")
+
+        # Institutional
+        inst_cn = {
+            "heavy-accumulation": "指数级暗池 DPI 全面 >55%，机构在大力加仓",
+            "accumulation": "指数级暗池 DPI 偏正面，机构在买入",
+            "mixed": "机构暗池资金分化",
+            "neutral": "机构暗池信号中性",
+            "institutional-caution": "指数级暗池 DPI 偏低，机构观望或在出货",
+        }
+        narrative_parts.append(f"**机构站位**: {inst_cn.get(sub_c['inst'], sub_c['inst'])}。")
+
+        for part in narrative_parts:
+            st.markdown(part)
+
+        # ═══════════════════════════════════════════
+        # 六维度详细分析
+        # ═══════════════════════════════════════════
+        st.markdown("---")
+        st.subheader("📊 六维度详细分析")
 
         # Row 1: Equity + Vol + Rates
         col1, col2, col3 = st.columns(3)
         with col1:
             with st.container(border=True):
-                st.markdown(f"**1️⃣ Equity Regime:** `{eq_c}`")
-                # Show index cards
+                st.markdown(f"**1️⃣ 权益体制** `{eq_c}`")
                 for sym in ["SPY", "QQQ", "IWM", "DIA"]:
                     d = eq_detail.get(sym)
                     if d:
@@ -1102,7 +1361,7 @@ def main():
 
         with col2:
             with st.container(border=True):
-                st.markdown(f"**2️⃣ Vol Regime:** `{vol_c}`")
+                st.markdown(f"**2️⃣ 波动率体制** `{vol_c}`")
                 vix = get_row(df, "VIX")
                 if vix is not None:
                     vix_p = vix.get("Current Price", np.nan)
@@ -1113,15 +1372,17 @@ def main():
 
         with col3:
             with st.container(border=True):
-                st.markdown(f"**3️⃣ Rates Regime:** `{rates_c}`")
+                st.markdown(f"**3️⃣ 利率环境** `{rates_c}`")
                 for sym in ["TLT", "HYG"]:
                     row = get_row(df, sym)
                     if row is not None:
                         p = row.get("Current Price", np.nan)
                         c = row.get("Change %", np.nan)
                         r = get_regime(row)
-                        color = "green" if c >= 0 else "red"
+                        color = "green" if not pd.isna(c) and c >= 0 else "red"
                         st.markdown(f"{sym}: ${safe(p,'.2f')} :{color}[{c:+.1f}%] | {render_regime(r)}")
+                    else:
+                        st.caption(f"{sym}: 无数据")
                 for sig in rates_sig:
                     st.caption(sig)
 
@@ -1129,9 +1390,8 @@ def main():
         col4, col5, col6 = st.columns(3)
         with col4:
             with st.container(border=True):
-                st.markdown(f"**4️⃣ Sector Rotation:** `{sector_c}`")
+                st.markdown(f"**4️⃣ 板块轮动** `{sector_c}`")
                 if sector_data:
-                    # Sort by change
                     sorted_sectors = sorted(sector_data.items(), key=lambda x: x[1].get("chg", 0) if not pd.isna(x[1].get("chg", np.nan)) else 0, reverse=True)
                     for sym, d in sorted_sectors:
                         chg = d.get("chg", np.nan)
@@ -1139,12 +1399,14 @@ def main():
                         chg_color = "green" if not pd.isna(chg) and chg >= 0 else "red"
                         dpi_str = f"DPI:{d['dpi5']:.0f}%" if not pd.isna(d.get("dpi5", np.nan)) else ""
                         st.markdown(f"`{sym}` {d.get('label','')} :{chg_color}[{chg_str}] {render_regime(d['regime'])} {dpi_str}")
+                else:
+                    st.caption("板块 ETF 数据不在当前 CSV 中")
                 for sig in sector_sig:
                     st.caption(sig)
 
         with col5:
             with st.container(border=True):
-                st.markdown(f"**5️⃣ Cross-Asset:** `{cross_c}`")
+                st.markdown(f"**5️⃣ 跨资产信号** `{cross_c}`")
                 for sym in ["GLD", "SLV", "USO", "UNG", "IBIT"]:
                     row = get_row(df, sym)
                     if row is not None:
@@ -1158,20 +1420,20 @@ def main():
 
         with col6:
             with st.container(border=True):
-                st.markdown(f"**6️⃣ Institutional:** `{inst_c}`")
+                st.markdown(f"**6️⃣ 机构站位** `{inst_c}`")
                 for sym in ["SPY", "QQQ", "IWM"]:
                     row = get_row(df, sym)
                     if row is not None:
                         dpi5 = row.get("5d DPI %", np.nan)
                         dpi1 = row.get("DPI %", np.nan)
                         color = "green" if not pd.isna(dpi5) and dpi5 > 50 else "red"
-                        st.markdown(f"`{sym}` 5d DPI: :{color}[{safe(dpi5,'.0f')}%] | Daily: {safe(dpi1,'.0f')}%")
+                        st.markdown(f"`{sym}` 5日DPI: :{color}[{safe(dpi5,'.0f')}%] | 当日: {safe(dpi1,'.0f')}%")
                 for sig in inst_sig:
                     st.caption(sig)
 
-        # ── Mag 7 Overview ──
+        # ── Mag 7 总览 ──
         st.markdown("---")
-        st.subheader("Mag 7 Overview")
+        st.subheader("Mag 7 总览")
         mag7_syms = ["NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA"]
         mag7_cols = st.columns(min(7, len(mag7_syms)))
         for i, sym in enumerate(mag7_syms):
@@ -1189,17 +1451,17 @@ def main():
                     st.caption(f"{render_regime(r)}")
                     st.caption(f"IV:{safe(ivr,'.0f')}% DPI:{safe(dpi5,'.0f')}%")
                 else:
-                    st.markdown(f"**{sym}**\n\nNo data")
+                    st.markdown(f"**{sym}**\n\n无数据")
 
     # ════════════════════════════════════════════
     # TAB 2: LAYER 2
     # ════════════════════════════════════════════
     with tab2:
-        st.subheader("Individual Stock Scoring")
+        st.subheader("个股期权流评分")
 
         scored = score_all(df)
         if scored.empty:
-            st.warning("No stocks scored.")
+            st.warning("无法评分，请检查数据格式。")
             return
 
         # Apply filters
@@ -1211,13 +1473,13 @@ def main():
 
         # Summary
         c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Total", len(scored))
-        c2.metric("Bullish (≥+20)", len(scored[scored["Score"] >= 20]))
-        c3.metric("Bearish (≤-20)", len(scored[scored["Score"] <= -20]))
-        c4.metric("Breakout", len(scored[scored["Regime"] == "breakout"]))
-        c5.metric("High-Vol", len(scored[scored["Regime"] == "high-vol"]))
+        c1.metric("总计", len(scored))
+        c2.metric("看多 (≥+20)", len(scored[scored["Score"] >= 20]))
+        c3.metric("看空 (≤-20)", len(scored[scored["Score"] <= -20]))
+        c4.metric("突破", len(scored[scored["Regime"] == "breakout"]))
+        c5.metric("高波动", len(scored[scored["Regime"] == "high-vol"]))
 
-        st.caption(f"Showing {len(filtered)} / {len(scored)}")
+        st.caption(f"显示 {len(filtered)} / {len(scored)} 只")
 
         for _, s in filtered.iterrows():
             chg = s["Change %"]
@@ -1228,20 +1490,19 @@ def main():
             dpi_s = f"DPI:{s['5d DPI']:.0f}%" if not pd.isna(s["5d DPI"]) else ""
             gr_s = f"GR:{s['Gamma Ratio']:.2f}" if not pd.isna(s["Gamma Ratio"]) else ""
 
-            header = f"**{s['Symbol']}** | Score: {score_s} | :{color}[{chg_s}] | {render_regime(s['Regime'])} | {gr_s} {dpi_s}"
+            header = f"**{s['Symbol']}** | 评分: {score_s} | :{color}[{chg_s}] | {render_regime(s['Regime'])} | {gr_s} {dpi_s}"
 
             with st.expander(header):
-                # Levels
-                st.caption(f"PW:{safe(s['Put Wall'],'.0f')} | HW:{safe(s['Hedge Wall'],'.0f')} | CW:{safe(s['Call Wall'],'.0f')} | KG:{safe(s['Key Gamma'],'.0f')} | Price:${s['Price']:.2f}")
+                st.caption(f"看跌墙:{safe(s['Put Wall'],'.0f')} | 对冲墙:{safe(s['Hedge Wall'],'.0f')} | 看涨墙:{safe(s['Call Wall'],'.0f')} | 关键Gamma:{safe(s['Key Gamma'],'.0f')} | 价格:${s['Price']:.2f}")
                 if not pd.isna(s.get("Implied Move")):
-                    st.caption(f"Implied range: [{s['Price']-s['Implied Move']:.1f}, {s['Price']+s['Implied Move']:.1f}]")
+                    st.caption(f"隐含波动范围: [{s['Price']-s['Implied Move']:.1f}, {s['Price']+s['Implied Move']:.1f}]")
 
                 mc = st.columns(5)
-                mc[0].metric("IV Rank", safe(s["IV Rank"], ".0f", "%"))
-                mc[1].metric("Garch", safe(s["Garch Rank"], ".0f", "%"))
-                mc[2].metric("Vol Ratio", safe(s["Volume Ratio"], ".2f"))
-                mc[3].metric("Call Vol", f"{int(s['Call Vol']):,}" if not pd.isna(s["Call Vol"]) else "—")
-                mc[4].metric("Put Vol", f"{int(s['Put Vol']):,}" if not pd.isna(s["Put Vol"]) else "—")
+                mc[0].metric("IV排名", safe(s["IV Rank"], ".0f", "%"))
+                mc[1].metric("Garch排名", safe(s["Garch Rank"], ".0f", "%"))
+                mc[2].metric("成交量比率", safe(s["Volume Ratio"], ".2f"))
+                mc[3].metric("Call成交量", f"{int(s['Call Vol']):,}" if not pd.isna(s["Call Vol"]) else "—")
+                mc[4].metric("Put成交量", f"{int(s['Put Vol']):,}" if not pd.isna(s["Put Vol"]) else "—")
 
                 st.markdown(render_signal_tags(s["Signals"]), unsafe_allow_html=True)
 
@@ -1249,18 +1510,18 @@ def main():
     # TAB 3: DEEP DIVE
     # ════════════════════════════════════════════
     with tab3:
-        st.subheader("Single Stock Deep Dive")
+        st.subheader("个股深度分析")
         all_syms = sorted(df["Symbol"].unique())
         default_idx = all_syms.index("QQQ") if "QQQ" in all_syms else 0
-        sel = st.selectbox("Select symbol", all_syms, index=default_idx)
+        sel = st.selectbox("选择标的", all_syms, index=default_idx)
 
         row = get_row(df, sel)
         if row is None:
-            st.warning("No data.")
+            st.warning("无数据。")
             return
         result = score_stock(row)
         if result is None:
-            st.warning("Cannot score.")
+            st.warning("无法评分（缺少关键数据）。")
             return
 
         c1, c2, c3 = st.columns([2, 1, 1])
@@ -1269,47 +1530,44 @@ def main():
             color = "green" if result["Change %"] >= 0 else "red"
             st.markdown(f":{color}[{result['Change %']:+.2f}%]")
         with c2:
-            st.metric("Score", f"{result['Score']:+d}", delta=result["Direction"])
+            dir_cn_map = {"bullish":"看多","lean-bull":"偏多","neutral":"中性","lean-bear":"偏空","bearish":"看空"}
+            st.metric("评分", f"{result['Score']:+d}", delta=dir_cn_map.get(result["Direction"], result["Direction"]))
         with c3:
-            st.markdown(f"**Regime:** {render_regime(result['Regime'])}")
+            st.markdown(f"**体制:** {render_regime(result['Regime'])}")
 
         st.markdown("---")
 
-        # Levels table
-        st.subheader("Key Levels")
+        st.subheader("关键价位")
         levels = []
-        for name, key in [("Put Wall", "Put Wall"), ("Hedge Wall", "Hedge Wall"), ("Call Wall", "Call Wall"), ("Key Gamma", "Key Gamma")]:
+        for name, key, cn in [("看跌墙", "Put Wall", "Put Wall"), ("对冲墙", "Hedge Wall", "Hedge Wall"), ("看涨墙", "Call Wall", "Call Wall"), ("关键Gamma", "Key Gamma", "Key Gamma")]:
             v = result.get(key, np.nan)
             if not pd.isna(v):
                 diff_pct = (result["Price"] - v) / result["Price"] * 100
-                status = "Above ✓" if result["Price"] > v else "BELOW ⚠️"
-                levels.append({"Level": name, "Value": v, "vs Price": f"{diff_pct:+.1f}%", "Status": status})
+                status = "上方 ✓" if result["Price"] > v else "下方 ⚠️"
+                levels.append({"价位": name, "数值": v, "距现价": f"{diff_pct:+.1f}%", "状态": status})
         if not pd.isna(result.get("Implied Move")):
-            levels.append({"Level": "Implied Low", "Value": round(result["Price"] - result["Implied Move"], 2), "vs Price": f"-${result['Implied Move']:.2f}", "Status": ""})
-            levels.append({"Level": "Implied High", "Value": round(result["Price"] + result["Implied Move"], 2), "vs Price": f"+${result['Implied Move']:.2f}", "Status": ""})
+            levels.append({"价位": "隐含下限", "数值": round(result["Price"] - result["Implied Move"], 2), "距现价": f"-${result['Implied Move']:.2f}", "状态": ""})
+            levels.append({"价位": "隐含上限", "数值": round(result["Price"] + result["Implied Move"], 2), "距现价": f"+${result['Implied Move']:.2f}", "状态": ""})
         st.dataframe(pd.DataFrame(levels), use_container_width=True, hide_index=True)
 
-        # Metrics
-        st.subheader("Options Flow")
+        st.subheader("期权流指标")
         mc = st.columns(4)
-        mc[0].metric("IV Rank", safe(result["IV Rank"], ".0f", "%"))
-        mc[0].metric("Garch", safe(result["Garch Rank"], ".0f", "%"))
-        mc[1].metric("Gamma Ratio", safe(result["Gamma Ratio"], ".3f"))
-        mc[1].metric("Vol Ratio", safe(result["Volume Ratio"], ".3f"))
-        mc[2].metric("5d DPI", safe(result["5d DPI"], ".1f", "%"))
-        mc[2].metric("NE Skew", safe(result["NE Skew"], ".4f"))
-        mc[3].metric("Call Vol", f"{int(result['Call Vol']):,}" if not pd.isna(result["Call Vol"]) else "—")
-        mc[3].metric("Put Vol", f"{int(result['Put Vol']):,}" if not pd.isna(result["Put Vol"]) else "—")
+        mc[0].metric("IV排名", safe(result["IV Rank"], ".0f", "%"))
+        mc[0].metric("Garch排名", safe(result["Garch Rank"], ".0f", "%"))
+        mc[1].metric("Gamma比率", safe(result["Gamma Ratio"], ".3f"))
+        mc[1].metric("成交量比率", safe(result["Volume Ratio"], ".3f"))
+        mc[2].metric("5日DPI", safe(result["5d DPI"], ".1f", "%"))
+        mc[2].metric("NE偏斜", safe(result["NE Skew"], ".4f"))
+        mc[3].metric("Call成交量", f"{int(result['Call Vol']):,}" if not pd.isna(result["Call Vol"]) else "—")
+        mc[3].metric("Put成交量", f"{int(result['Put Vol']):,}" if not pd.isna(result["Put Vol"]) else "—")
 
-        # Signal breakdown
-        st.subheader("Signals")
+        st.subheader("信号拆解")
         for label, pts, stype in result["Signals"]:
             icon = {"bull": "🟢", "bear": "🔴", "warn": "⚠️", "info": "ℹ️"}.get(stype, "")
             pts_s = f"**{'+' if pts > 0 else ''}{pts}** " if pts != 0 else ""
             st.markdown(f"{icon} {pts_s}{label}")
 
-        # Trading implications
-        st.subheader("Trading Implications")
+        st.subheader("交易启示")
         regime = result["Regime"]
         hw = result["Hedge Wall"]
         cw = result["Call Wall"]
@@ -1317,22 +1575,22 @@ def main():
         ivr = result["IV Rank"]
 
         if regime == "breakout":
-            st.markdown(f"📈 **Breakout** — 突破 Call Wall，做市商追涨。追多用 bull call spread。")
+            st.markdown(f"📈 **突破体制** — 价格突破 Call Wall，做市商被迫追涨对冲。追多建议用 bull call spread 控制成本。")
             if not pd.isna(kg):
-                st.markdown(f"🎯 Key Gamma {kg:.0f} 是回踩支撑位。")
+                st.markdown(f"🎯 Key Gamma {kg:.0f} 是回踩支撑位，不破可加仓。")
         elif regime == "mean-rev":
-            st.markdown(f"📊 **Mean-Rev** — HW {safe(hw,'.0f')} 支撑，CW {safe(cw,'.0f')} 阻力。区间交易 / iron condor。")
+            st.markdown(f"📊 **均值回归区** — 对冲墙 {safe(hw,'.0f')} 为支撑，看涨墙 {safe(cw,'.0f')} 为阻力。适合区间交易 / iron condor。")
         else:
-            st.markdown(f"⚠️ **High-Vol** — 跌破 HW，做市商 hedging 加速下跌。优先防守。")
+            st.markdown(f"⚠️ **高波动体制** — 跌破对冲墙，做市商 delta 对冲会加速下跌。优先防守。")
 
         if not pd.isna(ivr):
             if ivr > 70:
-                st.markdown(f"💰 IV Rank {ivr:.0f}% — 卖出策略 (short strangle / iron condor)")
+                st.markdown(f"💰 IV排名 {ivr:.0f}% — 期权昂贵，适合卖出策略 (short strangle / iron condor)")
             elif ivr < 25:
-                st.markdown(f"🏷️ IV Rank {ivr:.0f}% — 买入策略 (debit spread / straddle)")
+                st.markdown(f"🏷️ IV排名 {ivr:.0f}% — 期权便宜，适合买入策略 (debit spread / straddle)")
 
         if not pd.isna(result["5d DPI"]) and result["5d DPI"] > 55:
-            st.markdown(f"🏦 DPI {result['5d DPI']:.0f}% — 机构持续吸筹，逢低做多有支撑。")
+            st.markdown(f"🏦 5日DPI {result['5d DPI']:.0f}% — 机构暗池持续吸筹，逢低做多有支撑。")
 
 
 if __name__ == "__main__":
