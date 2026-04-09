@@ -1,29 +1,34 @@
-# SpotGamma Options Flow Analysis System
+# SpotGamma Options Flow System v2
 
 ## Quick Start
-
 ```bash
-pip install -r requirements.txt
-streamlit run app.py
+pip install streamlit pandas numpy
+streamlit run app_v2.py
 ```
 
-Open browser → Upload your SpotGamma CSV → Done.
+## What it does
 
-## System Architecture
+### Layer 1: Macro Structure (6 sub-judgments)
 
-### Layer 1: Macro Structure (Fixed Watchlist)
-Monitors key ETFs and Mag7 to determine market regime:
-- **Index**: SPY, QQQ, IWM, DIA
-- **Volatility**: VIX, UVXY
-- **Mag 7**: NVDA, AAPL, MSFT, AMZN, GOOGL, META, TSLA
-- **Bonds**: TLT, HYG, LQD
-- **Commodities**: GLD, SLV, USO, UNG
-- **Crypto**: IBIT, ETHE
-- **Sectors**: XLF, XLE, XLK, XLV, SMH, ARKK
+| # | Sub-judgment | Inputs | Outputs |
+|---|-------------|--------|---------|
+| 1 | **Equity Regime** | SPY, QQQ, IWM, DIA | full-breakout / largecap-breakout / mean-rev / risk-divergence / risk-off |
+| 2 | **Vol Regime** | VIX (level + structure), SPY/QQQ IV surface | vol-suppressed / normal / elevated / high / crisis |
+| 3 | **Rates Regime** | TLT × HYG | easing-bid / flight-to-quality / growth-confidence / rate-stress |
+| 4 | **Sector Rotation** | SMH, XLF, XLE, XLK, XLV, XLU, XBI, ARKK | offense-tech / offense-cyclical / defense / broad-riskon / broad-riskoff |
+| 5 | **Cross-Asset** | GLD, SLV, USO, UNG, IBIT | safe-haven / inflation / stagflation / demand-shock / supply-crisis |
+| 6 | **Institutional** | DPI across indices + sectors | heavy-accumulation / accumulation / mixed / institutional-caution |
+
+These 6 dimensions are synthesized into **QQQ Trading Guidance**:
+- Direction (bull → bear)
+- Strategy recommendations
+- Key price levels
+- Risk alerts
 
 ### Layer 2: Stock Scoring (-100 to +100)
-10-dimension scoring model applied to all stocks in the CSV.
+Applied to every stock in the CSV. 10 scoring dimensions.
 
-## Data Format
-Standard SpotGamma datatable CSV export. 
-T-1 close data, analyzed before T open.
+## CSV Requirements
+- Standard SpotGamma datatable export
+- Must include the standard 40 columns
+- For full Layer 1 coverage, include: SPY, QQQ, IWM, DIA, VIX, TLT, HYG, SMH, XLF, XLE, XLK, XLV, XLU, XBI, ARKK, GLD, SLV, USO, UNG, IBIT, plus Mag7
